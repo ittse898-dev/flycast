@@ -1,0 +1,1010 @@
+name: Flycast RPS Cards V4 Android
+'on':
+  workflow_dispatch:
+    inputs:
+      separate_install:
+        description: 'Use the SAME separate_install setting as your installed V2/V3 to preserve data'
+        type: boolean
+        required: true
+        default: false
+      app_name:
+        description: 'Android app display name (変更してもアプリID・登録カードは維持)'
+        type: string
+        required: true
+        default: 'カードバトルアーケード'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install ccache libcurl4-openssl-dev ninja-build
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+
+      - name: Configure two-player arcade controls, card library and app name
+        env:
+          RPS_SEPARATE_INSTALL: ${{ inputs.separate_install }}
+          RPS_APP_NAME: ${{ inputs.app_name }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          from xml.sax.saxutils import escape
+
+          def change_once(text, old, new):
+              if text.count(old) != 1:
+                  raise SystemExit("Unexpected source layout: " + old)
+              return text.replace(old, new, 1)
+
+          # Extend Dinosaur King's existing P1-to-P2 button remaps.
+          p = Path("core/hw/naomi/naomi_roms_input.h")
+          s = p.read_text()
+          anchor = '{ DC_BTN_X, "ROCK P2", 0, DC_BTN_A },'
+          s = change_once(s, anchor, anchor + '\n\t\t{ DC_BTN_Y, "SCISSORS P2", 0, DC_BTN_B },\n\t\t{ DC_BTN_Z, "PAPER P2", 0, DC_BTN_C },')
+          # Add the same P1-to-P2 remaps to the existing Mushiking JVS descriptor.
+          anchor = '{ NAOMI_BTN3_KEY, "HIT P2", 0, NAOMI_BTN0_KEY },'
+          s = change_once(s, anchor, anchor + '\n\t\t{ NAOMI_BTN4_KEY, "PINCH P2", 0, NAOMI_BTN1_KEY },\n\t\t{ NAOMI_BTN5_KEY, "THROW P2", 0, NAOMI_BTN2_KEY },')
+          p.write_text(s)
+
+          p = Path("core/ui/vgamepad.cpp")
+          s = p.read_text()
+          # Recognize the actual Dinosaur King and Mushiking input descriptors.
+          anchor = "static bool serviceMode;"
+          s = change_once(s, anchor, anchor + """
+          static bool rpsGame()
+          {
+              if (settings.platform.isConsole() || NaomiGameInputs == nullptr)
+                  return false;
+              for (const auto& button : NaomiGameInputs->buttons)
+              {
+                  if (button.name == nullptr)
+                      break;
+                  if ((settings.platform.isSystemSP() && button.source == DC_BTN_X
+                       && std::string(button.name) == "ROCK P2")
+                      || (!settings.platform.isSystemSP() && button.source == NAOMI_BTN3_KEY
+                          && std::string(button.name) == "HIT P2"))
+                      return true;
+              }
+              return false;
+          }
+          """)
+          # The existing DPad and Buttons layout groups now move P1 and P2 independently.
+          # All actual positions AND sizes are changed, so touch and rendering agree.
+          anchor = "Controls[InsertCard].size = { Layout[Elem_InsertCard].dw * scale, Layout[Elem_InsertCard].dh * scale };"
+          s = change_once(s, anchor, anchor + """
+              if (rpsGame())
+              {
+                  // P1 (left): rock above, scissors lower left, paper lower right.
+                  Controls[A].pos = Controls[Up].pos;
+                  Controls[B].pos = Controls[Left].pos;
+                  Controls[X].pos = Controls[Right].pos;
+                  Controls[A].size = Controls[B].size = Controls[X].size = Controls[Up].size;
+
+                  // P2 (right): same triangle, with three distinct P2 input sources.
+                  const float rightScale = Layout[Elem_Buttons].scale * uiscale;
+                  const float bx = Layout[Elem_Buttons].x * dcw - dx;
+                  const float by = Layout[Elem_Buttons].y * 480.f;
+                  Controls[Y].pos = { bx + 64.f * rightScale, by };
+                  Controls[Btn4].pos = { bx, by + 64.f * rightScale };
+                  Controls[Btn5].pos = { bx + 128.f * rightScale, by + 64.f * rightScale };
+                  Controls[Y].size = Controls[Btn4].size = Controls[Btn5].size =
+                      { 64.f * rightScale, 64.f * rightScale };
+              }""")
+          # Draw the same RPS art for both players. Y, Btn4 and Btn5 retain their distinct keys.
+          anchor = "const ImVec2* uv1 = &control.uv1;"
+          s = change_once(s, anchor, anchor + """
+              if (rpsGame())
+              {
+                  const Control* art = nullptr;
+                  switch (controlId)
+                  {
+                  case Y: art = &Controls[A]; break;
+                  case Btn4: art = &Controls[B]; break;
+                  case Btn5: art = &Controls[X]; break;
+                  default: break;
+                  }
+                  if (art != nullptr)
+                  {
+                      uv0 = &art->uv0;
+                      uv1 = &art->uv1;
+                  }
+              }""")
+          # Do not disable the two extended P2 controls on Dinosaur King; NAOMI uses its descriptors.
+          anchor = "else if (settings.platform.isSystemSP())\n\t\t{\n\t\t\tdisableControl(Btn4);\n\t\t\tdisableControl(Btn5);\n\t\t}"
+          s = change_once(s, anchor, "else if (settings.platform.isSystemSP() && !rpsGame())\n\t\t{\n\t\t\tdisableControl(Btn4);\n\t\t\tdisableControl(Btn5);\n\t\t}")
+          # Reapply the cached layout on game entry; other games get the original layout.
+          s = change_once(s, "void startGame()\n{",
+              "void startGame()\n{\n\tif (Controls[Left].pos.x != 0.f)\n\t\tapplyLayout();")
+          # In-game layout editing: show only the six gameplay keys and the auxiliary controls.
+          anchor = "void startEditing()\n{\n\tenableAllControls();"
+          s = change_once(s, anchor, anchor + """
+              if (rpsGame())
+              {
+                  disableControl(Left);
+                  disableControl(Up);
+                  disableControl(Right);
+                  disableControl(Down);
+                  disableControl(AnalogArea);
+                  disableControl(LeftTrigger);
+                  disableControl(RightTrigger);
+                  disableControl(Start);
+                  applyLayout();
+              }""")
+          # Ignore layout anchors of controls that are not independently movable in RPS mode.
+          anchor = "Element layoutHitTest(float x, float y)\n{\n\tfor (const auto& element : Layout)\n\t\tif (element.hitTest(x, y))\n\t\t\treturn static_cast<Element>(&element - &Layout[0]);\n\treturn Elem_None;\n}"
+          s = change_once(s, anchor, """Element layoutHitTest(float x, float y)
+          {
+              for (const auto& element : Layout)
+              {
+                  Element id = static_cast<Element>(&element - &Layout[0]);
+                  if (rpsGame() && id != Elem_DPad && id != Elem_Buttons &&
+                      id != Elem_FForward && id != Elem_ServiceMode && id != Elem_InsertCard)
+                      continue;
+                  if (element.hitTest(x, y))
+                      return id;
+              }
+              return Elem_None;
+          }""")
+          p.write_text(s)
+
+          p = Path("shell/android-studio/flycast/build.gradle.kts")
+          s = p.read_text()
+          separate_install = os.environ.get("RPS_SEPARATE_INSTALL", "false").lower() == "true"
+          application_id = "com.flycast.emulator.rpslayout.v2" if separate_install else "com.flycast.emulator.rpslayout"
+          s = change_once(s, 'applicationId = "com.flycast.emulator"',
+              'applicationId = "' + application_id + '"')
+          s = change_once(s, 'signingConfig = signingConfigs.getByName("release")',
+              'signingConfig = signingConfigs.getByName("debug")')
+          # An increased version code permits a normal update from V2/V3.
+          s = change_once(s, 'versionCode = 8', 'versionCode = 9')
+          s = change_once(s, 'versionName = gitVersionName()', 'versionName = gitVersionName() + "-V4"')
+          p.write_text(s)
+
+          p = Path("shell/android-studio/flycast/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          # The visible app name is configurable without changing the existing package ID.
+          label = os.environ.get("RPS_APP_NAME", "").strip() or "カードバトルアーケード"
+          if len(label) > 60 or label.startswith(("@", "?")) or any(ord(c) < 32 or c in "\\" for c in label):
+              raise SystemExit("Invalid Android app display name.")
+          s = change_once(s, 'android:label="@string/app_name"',
+              'android:label="' + escape(label, {'"': "&quot;", "'": "&apos;"}) + '"')
+          p.write_text(s)
+          # Add a local card registry to the existing barcode menu.
+          p = Path("core/ui/gui.cpp")
+          s = p.read_text()
+          helper = r"""
+          // Local, user-managed card library for the custom Android build.
+          namespace {
+          struct RpsSavedCard {
+              std::string name;
+              std::string code;
+              int kind = 0;
+              bool favorite = false;
+          };
+          constexpr int RpsCardLimit = 1000;
+          constexpr const char *RpsCardSection = "rps_card_library";
+          // Store folders separately from the V2 card data. Stable IDs 0..4
+          // correspond to the old categories; custom IDs never change when displayed.
+          struct RpsFolder {
+              int id;
+              std::string name;
+              int sort = 0;
+          };
+          constexpr int RpsFolderLimit = 64;
+          constexpr const char *RpsFolderSection = "rps_card_folders";
+          const char *const RpsSortNames[] = {"登録順", "名前順（昇順）", "名前順（降順）", "最近使った順"};
+          
+          static std::string rpsHexEncode(const std::string& value)
+          {
+              const char *digits = "0123456789ABCDEF";
+              std::string result;
+              for (unsigned char c : value) {
+                  result += digits[c >> 4];
+                  result += digits[c & 15];
+              }
+              return result;
+          }
+          
+          static std::string rpsHexDecode(const std::string& value)
+          {
+              auto digit = [](char c) -> int {
+                  if (c >= '0' && c <= '9') return c - '0';
+                  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                  return -1;
+              };
+              if (value.size() % 2 != 0) return {};
+              std::string result;
+              for (size_t i = 0; i < value.size(); i += 2) {
+                  int a = digit(value[i]), b = digit(value[i + 1]);
+                  if (a < 0 || b < 0) return {};
+                  result += char(a * 16 + b);
+              }
+              return result;
+          }
+          
+          static std::string rpsTrim(std::string value)
+          {
+              size_t first = value.find_first_not_of(" \t\r\n");
+              if (first == std::string::npos) return {};
+              return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+          }
+          
+          static int rpsParseInt(const std::string& text, int fallback)
+          {
+              try {
+                  size_t end = 0;
+                  int value = std::stoi(text, &end);
+                  return end == text.size() ? value : fallback;
+              } catch (...) {
+                  return fallback;
+              }
+          }
+          
+          static int rpsFolderIndex(const std::vector<RpsFolder>& folders, int id)
+          {
+              for (int i = 0; i < static_cast<int>(folders.size()); ++i)
+                  if (folders[i].id == id) return i;
+              return -1;
+          }
+          
+          static bool rpsValidFolderName(const std::string& name)
+          {
+              return !name.empty() && name.size() <= 95 && name != "すべて" &&
+                  name.find("##") == std::string::npos &&
+                  std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
+          }
+          
+          static std::vector<RpsFolder> rpsDefaultFolders()
+          {
+              return {{0, "恐竜"}, {1, "わざ"}, {2, "超わざ"}, {3, "たまご"}, {4, "その他"}};
+          }
+          
+          static std::vector<RpsFolder> rpsLoadFolders()
+          {
+              const int count = rpsParseInt(config::loadStr(RpsFolderSection, "count", ""), 0);
+              if (count <= 0 || count > RpsFolderLimit) return rpsDefaultFolders();
+              std::vector<RpsFolder> folders;
+              for (int i = 0; i < count; ++i) {
+                  const std::string entry = config::loadStr(RpsFolderSection, "entry_" + std::to_string(i), "");
+                  size_t a = entry.find(':');
+                  size_t b = a == std::string::npos ? a : entry.find(':', a + 1);
+                  if (a == std::string::npos || b == std::string::npos) continue;
+                  int id = rpsParseInt(entry.substr(0, a), -1);
+                  int sort = rpsParseInt(entry.substr(a+1, b-a-1), 0);
+                  std::string name = rpsHexDecode(entry.substr(b+1));
+                  if (id < 0 || id > 1000000 || rpsFolderIndex(folders, id) >= 0 || !rpsValidFolderName(name))
+                      continue;
+                  if (sort < 0 || sort > 3) sort = 0;
+                  folders.push_back({id, name, sort});
+              }
+              return folders.empty() ? rpsDefaultFolders() : folders;
+          }
+          
+          static void rpsPersistFolders(const std::vector<RpsFolder>& folders, int allSort)
+          {
+              for (int i = 0; i < static_cast<int>(folders.size()); ++i) {
+                  const auto& folder = folders[i];
+                  config::saveStr(RpsFolderSection, "entry_" + std::to_string(i),
+                      std::to_string(folder.id) + ":" + std::to_string(folder.sort) + ":" + rpsHexEncode(folder.name));
+              }
+              config::saveStr(RpsFolderSection, "count", std::to_string(folders.size()));
+              config::saveStr(RpsFolderSection, "all_sort", std::to_string(allSort));
+              SaveSettings();
+          }
+          
+          static int rpsFallbackFolder(const std::vector<RpsFolder>& folders, int excluded = -1)
+          {
+              if (excluded != 4 && rpsFolderIndex(folders, 4) >= 0) return 4;
+              for (const auto& folder : folders)
+                  if (folder.id != excluded) return folder.id;
+              return -1;
+          }
+          
+          static const char* rpsFolderLabel(const std::vector<RpsFolder>& folders, int id)
+          {
+              const int index = rpsFolderIndex(folders, id);
+              return index < 0 ? "すべて" : folders[index].name.c_str();
+          }
+          
+          static bool rpsFolderCombo(const char* label, int& id, const std::vector<RpsFolder>& folders, bool includeAll = false)
+          {
+              bool changed = false;
+              if (ImGui::BeginCombo(label, rpsFolderLabel(folders, id))) {
+                  if (includeAll && ImGui::Selectable("すべて", id == -1)) {
+                      id = -1;
+                      changed = true;
+                  }
+                  for (const auto& folder : folders) {
+                      ImGui::PushID(folder.id);
+                      const bool active = id == folder.id;
+                      if (ImGui::Selectable(folder.name.c_str(), active)) {
+                          id = folder.id;
+                          changed = true;
+                      }
+                      if (active) ImGui::SetItemDefaultFocus();
+                      ImGui::PopID();
+                  }
+                  ImGui::EndCombo();
+              }
+              return changed;
+          }
+          
+          // Sort Japanese kana together, and ASCII letters case-insensitively.
+          // Kanji have no phonetic readings in the registry; they keep Unicode order.
+          static std::u32string rpsNameKey(const std::string& name)
+          {
+              std::u32string key;
+              for (size_t i = 0; i < name.size();) {
+                  const unsigned char lead = name[i++];
+                  char32_t cp = lead;
+                  int extra = 0;
+                  if ((lead & 0xE0) == 0xC0) { cp = lead & 0x1F; extra = 1; }
+                  else if ((lead & 0xF0) == 0xE0) { cp = lead & 0x0F; extra = 2; }
+                  else if ((lead & 0xF8) == 0xF0) { cp = lead & 0x07; extra = 3; }
+                  for (int j = 0; j < extra; ++j) {
+                      if (i >= name.size() || (static_cast<unsigned char>(name[i]) & 0xC0) != 0x80) {
+                          cp = 0xFFFD;
+                          break;
+                      }
+                      cp = (cp << 6) | (static_cast<unsigned char>(name[i++]) & 0x3F);
+                  }
+                  if (cp >= U'A' && cp <= U'Z') cp += 32;
+                  if (cp >= 0xFF01 && cp <= 0xFF5E) {
+                      cp -= 0xFEE0;
+                      if (cp >= U'A' && cp <= U'Z') cp += 32;
+                  }
+                  if (cp >= 0x3041 && cp <= 0x3096) cp += 0x60;
+                  key.push_back(cp);
+              }
+              return key;
+          }
+          
+          static void rpsSortVisible(std::vector<int>& visible, const std::vector<RpsSavedCard>& cards,
+                                     const std::vector<std::string>& recent, int sort)
+          {
+              if (sort == 1 || sort == 2) {
+                  std::vector<std::u32string> keys(cards.size());
+                  for (int i : visible) keys[i] = rpsNameKey(cards[i].name);
+                  std::stable_sort(visible.begin(), visible.end(), [&](int a, int b) {
+                      return sort == 1 ? keys[a] < keys[b] : keys[b] < keys[a];
+                  });
+              } else if (sort == 3) {
+                  std::vector<int> rank(cards.size(), static_cast<int>(recent.size()));
+                  for (int i : visible) {
+                      const auto it = std::find(recent.begin(), recent.end(), cards[i].code);
+                      rank[i] = static_cast<int>(it - recent.begin());
+                  }
+                  // Unused cards remain in their registration order at the end.
+                  std::stable_sort(visible.begin(), visible.end(), [&](int a, int b) { return rank[a] < rank[b]; });
+              }
+          }
+          
+          static std::string rpsCardKey(int index)
+          {
+              return "entry_" + std::to_string(index);
+          }
+          
+          static void rpsSaveCard(int index, const RpsSavedCard& card)
+          {
+              // Keep every card readable even by V2; V3 saves its full folder ID separately.
+              const int legacyKind = card.kind >= 0 && card.kind <= 4 ? card.kind : 4;
+              config::saveStr(RpsCardSection, rpsCardKey(index),
+                  std::to_string(legacyKind) + ":" + rpsHexEncode(card.name) + ":" + rpsHexEncode(card.code));
+          }
+          
+          static std::vector<RpsSavedCard> rpsLoadCards(const std::vector<RpsFolder>& folders)
+          {
+              std::vector<RpsSavedCard> cards;
+              std::string rawCount = config::loadStr(RpsCardSection, "count", "unset");
+              if (rawCount == "unset") {
+                  cards.push_back({"ティラノサウルス (Hunter)", "SEGA6DMG8L7K",
+                      rpsFolderIndex(folders, 0) >= 0 ? 0 : folders.front().id});
+                  return cards;
+              }
+              int count = 0;
+              try { count = std::stoi(rawCount); } catch (...) {}
+              count = std::max(0, std::min(count, RpsCardLimit));
+              for (int i = 0; i < count; ++i) {
+                  std::string entry = config::loadStr(RpsCardSection, rpsCardKey(i), "");
+                  size_t a = entry.find(':');
+                  size_t b = a == std::string::npos ? a : entry.find(':', a + 1);
+                  if (a != 1 || b == std::string::npos || entry[0] < '0' || entry[0] > '4') continue;
+                  RpsSavedCard card{rpsHexDecode(entry.substr(a+1, b-a-1)),
+                                   rpsHexDecode(entry.substr(b+1)), entry[0]-'0'};
+                  card.favorite = config::loadStr(RpsCardSection, "favorite_" + std::to_string(i), "0") == "1";
+                  // An assignment includes the barcode, preventing stale index metadata
+                  // from applying to a different card if a V2 list was edited later.
+                  const std::string assignment = config::loadStr(RpsFolderSection, "card_" + std::to_string(i), "");
+                  const size_t sep = assignment.find(':');
+                  if (sep != std::string::npos && rpsHexDecode(assignment.substr(sep+1)) == card.code) {
+                      const int folderId = rpsParseInt(assignment.substr(0, sep), -1);
+                      if (rpsFolderIndex(folders, folderId) >= 0) card.kind = folderId;
+                  }
+                  if (rpsFolderIndex(folders, card.kind) < 0) card.kind = rpsFallbackFolder(folders);
+                  if (!card.name.empty() && !card.code.empty() && card.code.size() <= 63)
+                      cards.push_back(card);
+              }
+              return cards;
+          }
+          
+          static void rpsPersistCards(const std::vector<RpsSavedCard>& cards)
+          {
+              // Don't rewrite entries that have not changed.
+              for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
+                  const auto& card = cards[i];
+                  const int legacyKind = card.kind >= 0 && card.kind <= 4 ? card.kind : 4;
+                  const std::string encoded = std::to_string(legacyKind) + ":" +
+                      rpsHexEncode(card.name) + ":" + rpsHexEncode(card.code);
+                  if (config::loadStr(RpsCardSection, rpsCardKey(i), "") != encoded)
+                      rpsSaveCard(i, card);
+                  config::saveStr(RpsCardSection, "favorite_" + std::to_string(i), card.favorite ? "1" : "0");
+                  config::saveStr(RpsFolderSection, "card_" + std::to_string(i),
+                      std::to_string(card.kind) + ":" + rpsHexEncode(card.code));
+              }
+              config::saveStr(RpsCardSection, "count", std::to_string(cards.size()));
+              SaveSettings();
+          }
+          
+          static int rpsUpsert(std::vector<RpsSavedCard>& cards, std::string name,
+                               std::string code, int kind, const std::vector<RpsFolder>& folders)
+          {
+              name = rpsTrim(name);
+              code = rpsTrim(code);
+              if (name.empty() || name.size() > 127 || code.empty() || code.size() > 63 ||
+                  rpsFolderIndex(folders, kind) < 0 ||
+                  !std::all_of(code.begin(), code.end(), [](unsigned char c) { return c >= 33 && c <= 126; }))
+                  return -1;
+              for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
+                  if (cards[i].code == code) {
+                      const bool favorite = cards[i].favorite;
+                      cards[i] = {name, code, kind, favorite};
+                      return i;
+                  }
+              }
+              if (cards.size() >= RpsCardLimit) return -1;
+              cards.push_back({name, code, kind});
+              return static_cast<int>(cards.size()) - 1;
+          }
+          
+          static std::vector<std::string> rpsLoadRecent()
+          {
+              std::vector<std::string> result;
+              for (int i = 0; i < 30; ++i) {
+                  std::string value = rpsHexDecode(config::loadStr(RpsCardSection, "recent_" + std::to_string(i), ""));
+                  if (!value.empty()) result.push_back(value);
+              }
+              return result;
+          }
+          
+          static void rpsMarkRecent(std::vector<std::string>& recent, const std::string& code)
+          {
+              recent.erase(std::remove(recent.begin(), recent.end(), code), recent.end());
+              recent.insert(recent.begin(), code);
+              if (recent.size() > 30) recent.resize(30);
+              for (int i = 0; i < 30; ++i)
+                  config::saveStr(RpsCardSection, "recent_" + std::to_string(i),
+                      i < static_cast<int>(recent.size()) ? rpsHexEncode(recent[i]) : "");
+              SaveSettings();
+          }
+          
+          // A gesture started inside the list remains owned by the list until release.
+          // Calculate from the initial touch position, not accumulated per-frame deltas.
+          struct RpsListTouch {
+              bool tracking = false;
+              bool moved = false;
+              ImVec2 start = {};
+              float startScroll = 0.f;
+          
+              void reset() { tracking = moved = false; }
+          
+              bool update()
+              {
+                  const ImVec2 mouse = ImGui::GetIO().MousePos;
+                  const ImVec2 pos = ImGui::GetWindowPos();
+                  if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                      reset();
+                      const float right = pos.x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;
+                      if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                          mouse.x >= pos.x && mouse.x < right) {
+                          tracking = true;
+                          start = mouse;
+                          startScroll = ImGui::GetScrollY();
+                      }
+                  }
+          
+                  if (tracking && ImGui::IsMousePosValid(&mouse) && (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+                                   ImGui::IsMouseReleased(ImGuiMouseButton_Left))) {
+                      const float dy = mouse.y - start.y;
+                      const float dx = mouse.x - start.x;
+                      if (dy > uiScaled(8.f) || dy < -uiScaled(8.f) ||
+                          dx > uiScaled(12.f) || dx < -uiScaled(12.f))
+                          moved = true;
+                      if (moved) {
+                          const float target = std::max(0.f, std::min(ImGui::GetScrollMaxY(), startScroll - dy));
+                          ImGui::SetScrollY(target);
+                      }
+                  }
+                  // Suppress row, favorite, and edit activation on the release of a swipe.
+                  const bool tap = !moved;
+                  if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) reset();
+                  return tap;
+              }
+          };
+          
+          static void rpsCardLibrary(float buttonWidth)
+          {
+              static std::vector<RpsSavedCard> cards;
+              static std::vector<RpsFolder> folders;
+              static std::vector<std::string> recent;
+              static int allSort = 0;
+              static int folderEditing = -1;
+              static char folderName[96] = {};
+              static bool confirmFolderDelete = false;
+              static RpsListTouch touch;
+              static char filter[128] = {};
+              static char name[128] = {};
+              static char code[64] = {};
+              static char bulk[262144] = {};
+              static int kind = 0;
+              static int category = -1;
+              static int selected = -1;
+              // 0: play, 1: manage, 2: edit/add, 3: bulk import, 4: folder management
+              static int mode = 0;
+              static bool favoritesOnly = false;
+              static bool recentOnly = false;
+              static bool confirmDelete = false;
+              static bool resetScroll = true;
+              static std::string message;
+              const char *popup = "カード一覧##rps_library";
+          
+              if (ImGui::Button("カード一覧", ScaledVec2(buttonWidth, 38))) {
+                  folders = rpsLoadFolders();
+                  cards = rpsLoadCards(folders);
+                  allSort = rpsParseInt(config::loadStr(RpsFolderSection, "all_sort", "0"), 0);
+                  if (allSort < 0 || allSort > 3) allSort = 0;
+                  if (rpsFolderIndex(folders, category) < 0) category = -1;
+                  folderEditing = -1;
+                  folderName[0] = 0;
+                  confirmFolderDelete = false;
+                  recent = rpsLoadRecent();
+                  selected = -1;
+                  mode = 0;
+                  message.clear();
+                  confirmDelete = false;
+                  resetScroll = true;
+                  touch.reset();
+                  ImGui::OpenPopup(popup);
+              }
+              if (!ImGui::IsPopupOpen(popup)) return;
+          
+              const ImVec2 display = ImGui::GetIO().DisplaySize;
+              ImGui::SetNextWindowSize(ImVec2(std::max(1.f, display.x - uiScaled(12.f)),
+                                              std::max(1.f, display.y - uiScaled(12.f))),
+                                      ImGuiCond_Always);
+              centerNextWindow();
+              if (!ImGui::BeginPopupModal(popup, nullptr,
+                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize)) return;
+          
+              auto startEdit = [&](int index) {
+                  selected = index;
+                  name[0] = code[0] = 0;
+                  kind = rpsFolderIndex(folders, category) >= 0 ? category : folders.front().id;
+                  if (index >= 0 && index < static_cast<int>(cards.size())) {
+                      const auto& card = cards[index];
+                      snprintf(name, sizeof(name), "%s", card.name.c_str());
+                      snprintf(code, sizeof(code), "%s", card.code.c_str());
+                      kind = card.kind;
+                  }
+                  confirmDelete = false;
+                  message.clear();
+                  mode = 2;
+              };
+          
+              auto changeMode = [&](int next) {
+                  mode = next;
+                  message.clear();
+                  confirmDelete = false;
+                  confirmFolderDelete = false;
+                  resetScroll = true;
+                  touch.reset();
+              };
+          
+              auto editFolder = [&](int id) {
+                  folderEditing = id;
+                  const int index = rpsFolderIndex(folders, id);
+                  if (index >= 0)
+                      snprintf(folderName, sizeof(folderName), "%s", folders[index].name.c_str());
+                  else
+                      folderName[0] = 0;
+                  confirmFolderDelete = false;
+                  message.clear();
+              };
+          
+              // The original card storage format, game input and resume path are preserved.
+              auto useCard = [&](const std::string& value) {
+                  const std::string current = rpsTrim(value);
+                  if (current.empty() || current.size() > 63) return;
+                  rpsMarkRecent(recent, current);
+                  card_reader::barcodeSetCard(current.c_str());
+                  ImGui::CloseCurrentPopup();
+                  GamepadDevice::load_system_mappings();
+                  gui_resume_game();
+              };
+          
+              if (mode == 0 || mode == 1) {
+                  if (mode == 0) {
+                      if (ImGui::Button("カード管理")) changeMode(1);
+                      ImGui::SameLine();
+                      if (ImGui::Button("閉じる")) ImGui::CloseCurrentPopup();
+                  } else {
+                      if (ImGui::Button("使用画面")) changeMode(0);
+                      ImGui::SameLine();
+                      if (ImGui::Button("新規登録")) startEdit(-1);
+                      ImGui::SameLine();
+                      if (ImGui::Button("一括登録")) {
+                          bulk[0] = 0;
+                          kind = rpsFolderIndex(folders, category) >= 0 ? category : folders.front().id;
+                          changeMode(3);
+                      }
+                  }
+                  ImGui::SameLine();
+                  ImGui::Text("登録 %d 枚", static_cast<int>(cards.size()));
+                  if (mode == 1) {
+                      if (ImGui::Button("フォルダ管理")) {
+                          changeMode(4);
+                          editFolder(rpsFolderIndex(folders, category) >= 0 ? category : folders.front().id);
+                      }
+                  }
+          
+                  const float clearWidth = ImGui::CalcTextSize("検索解除").x + 2.f * ImGui::GetStyle().FramePadding.x;
+                  ImGui::SetNextItemWidth(std::max(uiScaled(40.f),
+                      ImGui::GetContentRegionAvail().x - clearWidth - ImGui::GetStyle().ItemSpacing.x));
+                  static std::string previousFilter;
+                  InputText("##rps_search", filter, sizeof(filter), ImGuiInputTextFlags_None);
+                  if (previousFilter != filter) {
+                      previousFilter = filter;
+                      resetScroll = true;
+                  }
+                  ImGui::SameLine();
+                  if (ImGui::Button("検索解除", ImVec2(clearWidth, 0))) {
+                      filter[0] = 0;
+                      resetScroll = true;
+                  }
+          
+                  // Keep the familiar category buttons for short lists. A combo prevents
+                  // many folders or long names from crowding the card list off the screen.
+                  bool longFolderName = false;
+                  for (const auto& folder : folders)
+                      if (ImGui::CalcTextSize(folder.name.c_str()).x > ImGui::GetContentRegionAvail().x * 0.4f)
+                          longFolderName = true;
+                  if (folders.size() > 8 || longFolderName) {
+                      ImGui::SetNextItemWidth(-1.f);
+                      if (rpsFolderCombo("##rps_folder_filter", category, folders, true)) resetScroll = true;
+                  } else {
+                      for (int i = -1; i < static_cast<int>(folders.size()); ++i) {
+                          const int id = i < 0 ? -1 : folders[i].id;
+                          const char* label = i < 0 ? "すべて" : folders[i].name.c_str();
+                          const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.f;
+                          if (i >= 0) {
+                              const float nextX = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width;
+                              if (nextX < ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x)
+                                  ImGui::SameLine();
+                          }
+                          ImGui::PushID(id);
+                          const bool active = category == id;
+                          if (active)
+                              ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                          const bool pressed = ImGui::Button(label);
+                          if (active) ImGui::PopStyleColor();
+                          ImGui::PopID();
+                          if (pressed) {
+                              category = id;
+                              resetScroll = true;
+                          }
+                      }
+                  }
+          
+                  const int folderIndex = rpsFolderIndex(folders, category);
+                  int& sort = folderIndex < 0 ? allSort : folders[folderIndex].sort;
+                  ImGui::SetNextItemWidth(std::min(uiScaled(230.f), ImGui::GetContentRegionAvail().x * 0.65f));
+                  if (ImGui::Combo("並べ替え##rps_sort", &sort, RpsSortNames, 4)) {
+                      rpsPersistFolders(folders, allSort);
+                      resetScroll = true;
+                  }
+          
+                  if (ImGui::Checkbox("お気に入りのみ", &favoritesOnly)) resetScroll = true;
+                  ImGui::SameLine();
+                  if (ImGui::Checkbox("最近使ったのみ", &recentOnly)) resetScroll = true;
+          
+                  std::vector<int> visible;
+                  auto matches = [&](const RpsSavedCard& card) {
+                      return (category < 0 || card.kind == category) &&
+                          (!favoritesOnly || card.favorite) &&
+                          (card.name.find(filter) != std::string::npos ||
+                           card.code.find(filter) != std::string::npos);
+                  };
+                  for (int i = 0; i < static_cast<int>(cards.size()); ++i)
+                      if (matches(cards[i]) && (!recentOnly ||
+                              std::find(recent.begin(), recent.end(), cards[i].code) != recent.end()))
+                          visible.push_back(i);
+                  rpsSortVisible(visible, cards, recent, sort);
+                  ImGui::Text("%s %d 枚 | [*] お気に入り",
+                              mode == 0 ? "タップで使用" : "タップで編集",
+                              static_cast<int>(visible.size()));
+          
+                  // Avoid DragScrolling's active-item conflict with selectable rows.
+                  // Handle swipes even when a touch starts directly on a card or favorite button.
+                  ImGui::BeginChild("##rps_entries_v2", ImVec2(0, 0), ImGuiChildFlags_Borders);
+                  if (resetScroll) {
+                      ImGui::SetScrollY(0.f);
+                      touch.reset();
+                      resetScroll = false;
+                  }
+                  const bool allowTap = touch.update();
+                  int useIndex = -1;
+                  int editIndex = -1;
+                  int toggleFavorite = -1;
+                  const float rowHeight = uiScaled(39.f);
+                  const float favoriteWidth = uiScaled(48.f);
+                  ImGuiListClipper clipper;
+                  clipper.Begin(static_cast<int>(visible.size()), rowHeight + ImGui::GetStyle().ItemSpacing.y);
+                  while (clipper.Step()) {
+                      for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+                          const int i = visible[index];
+                          const auto& card = cards[i];
+                          ImGui::PushID(i);
+                          const std::string label = card.name + "  /  " + rpsFolderLabel(folders, card.kind) + "##rps_item";
+                          const float rowWidth = std::max(uiScaled(20.f), ImGui::GetContentRegionAvail().x
+                              - favoriteWidth - ImGui::GetStyle().ItemSpacing.x);
+                          if (ImGui::Selectable(label.c_str(), false, 0, ImVec2(rowWidth, rowHeight)) && allowTap) {
+                              if (mode == 0) useIndex = i;
+                              if (mode == 1) editIndex = i;
+                          }
+                          ImGui::SameLine();
+                          if (ImGui::Button(card.favorite ? "[*]" : "[ ]", ImVec2(favoriteWidth, rowHeight)) && allowTap)
+                              toggleFavorite = i;
+                          ImGui::PopID();
+                      }
+                  }
+                  if (visible.empty()) ImGui::TextUnformatted("該当するカードがありません");
+                  ImGui::EndChild();
+                  if (toggleFavorite >= 0) {
+                      cards[toggleFavorite].favorite = !cards[toggleFavorite].favorite;
+                      rpsPersistCards(cards);
+                  }
+                  if (editIndex >= 0) startEdit(editIndex);
+                  if (useIndex >= 0) useCard(cards[useIndex].code);
+              } else if (mode == 2) {
+                  if (ImGui::Button("管理一覧に戻る")) changeMode(1);
+                  ImGui::TextUnformatted(selected < 0 ? "新規登録" : "カード編集");
+                  ImGui::TextUnformatted("カード名");
+                  ImGui::SetNextItemWidth(-1.f);
+                  InputText("##rps_name", name, sizeof(name), ImGuiInputTextFlags_None);
+                  ImGui::TextUnformatted("バーコード");
+                  ImGui::SetNextItemWidth(-1.f);
+                  InputText("##rps_code", code, sizeof(code), ImGuiInputTextFlags_None);
+                  ImGui::SetNextItemWidth(std::min(uiScaled(300.f), ImGui::GetContentRegionAvail().x * 0.75f));
+                  rpsFolderCombo("フォルダ##rps_kind", kind, folders);
+          
+                  if (ImGui::Button("保存")) {
+                      const std::string n = rpsTrim(name);
+                      const std::string c = rpsTrim(code);
+                      if (n.empty() || n.size() > 127 || c.empty() || c.size() > 63 ||
+                          !std::all_of(c.begin(), c.end(), [](unsigned char v) { return v >= 33 && v <= 126; })) {
+                          message = "カード名とバーコードを確認してください";
+                      } else if (selected >= 0 && selected < static_cast<int>(cards.size())) {
+                          bool duplicate = false;
+                          for (int i = 0; i < static_cast<int>(cards.size()); ++i)
+                              if (i != selected && cards[i].code == c) duplicate = true;
+                          if (duplicate) message = "同じバーコードのカードが登録済みです";
+                          else {
+                              cards[selected] = {n, c, kind, cards[selected].favorite};
+                              rpsPersistCards(cards);
+                              changeMode(1);
+                          }
+                      } else {
+                          int index = rpsUpsert(cards, n, c, kind, folders);
+                          if (index < 0) message = "登録上限です";
+                          else {
+                              rpsPersistCards(cards);
+                              changeMode(1);
+                          }
+                      }
+                  }
+                  ImGui::SameLine();
+                  if (ImGui::Button("このカードを使う")) {
+                      if (rpsTrim(code).empty()) message = "バーコードを入力してください";
+                      else useCard(code);
+                  }
+                  if (selected >= 0 && selected < static_cast<int>(cards.size())) {
+                      if (!confirmDelete) {
+                          if (ImGui::Button("このカードを削除")) confirmDelete = true;
+                      } else {
+                          if (ImGui::Button("削除を確定")) {
+                              cards.erase(cards.begin() + selected);
+                              rpsPersistCards(cards);
+                              selected = -1;
+                              changeMode(1);
+                          }
+                          ImGui::SameLine();
+                          if (ImGui::Button("削除を中止")) confirmDelete = false;
+                      }
+                  }
+                  ImGui::TextWrapped("%s", message.c_str());
+              } else if (mode == 4) {
+                  if (ImGui::Button("管理一覧に戻る")) changeMode(1);
+                  ImGui::Text("フォルダ %d / %d", static_cast<int>(folders.size()), RpsFolderLimit);
+                  if (ImGui::Button("新規フォルダ")) editFolder(-1);
+                  int chosen = folderEditing;
+                  ImGui::SetNextItemWidth(std::min(uiScaled(320.f), ImGui::GetContentRegionAvail().x * 0.75f));
+                  // When creating a folder, the existing-folder selector is still available.
+                  if (ImGui::BeginCombo("編集するフォルダ##rps_folder_edit",
+                          rpsFolderIndex(folders, chosen) < 0 ? "新規作成" : rpsFolderLabel(folders, chosen))) {
+                      for (const auto& folder : folders) {
+                          ImGui::PushID(folder.id);
+                          if (ImGui::Selectable(folder.name.c_str(), folder.id == chosen)) editFolder(folder.id);
+                          ImGui::PopID();
+                      }
+                      ImGui::EndCombo();
+                  }
+                  ImGui::TextUnformatted(folderEditing < 0 ? "新しいフォルダ名" : "フォルダ名");
+                  ImGui::SetNextItemWidth(-1.f);
+                  InputText("##rps_folder_name", folderName, sizeof(folderName), ImGuiInputTextFlags_None);
+          
+                  const int index = rpsFolderIndex(folders, folderEditing);
+                  if (ImGui::Button(index < 0 ? "作成" : "名前を保存")) {
+                      const std::string proposed = rpsTrim(folderName);
+                      const bool duplicate = std::any_of(folders.begin(), folders.end(), [&](const RpsFolder& folder) {
+                          return folder.id != folderEditing && folder.name == proposed;
+                      });
+                      if (!rpsValidFolderName(proposed)) message = "フォルダ名を確認してください";
+                      else if (duplicate) message = "同じ名前のフォルダが存在します";
+                      else if (index < 0 && folders.size() >= RpsFolderLimit) message = "フォルダ数の上限です";
+                      else {
+                          if (index >= 0) folders[index].name = proposed;
+                          else {
+                              // Reuse only IDs that are not referenced by any remaining folder.
+                              int newId = 5;
+                              while (rpsFolderIndex(folders, newId) >= 0) ++newId;
+                              folders.push_back({newId, proposed, 0});
+                              folderEditing = newId;
+                          }
+                          rpsPersistFolders(folders, allSort);
+                          confirmFolderDelete = false;
+                          message = "保存しました";
+                          resetScroll = true;
+                      }
+                  }
+                  // Refresh the selected index after an insertion.
+                  const int current = rpsFolderIndex(folders, folderEditing);
+                  if (current >= 0) {
+                      const int cardCount = static_cast<int>(std::count_if(cards.begin(), cards.end(),
+                          [&](const RpsSavedCard& card) { return card.kind == folderEditing; }));
+                      ImGui::Text("このフォルダのカード: %d 枚", cardCount);
+                      if (folders.size() <= 1) ImGui::TextUnformatted("最後のフォルダは削除できません");
+                      else if (!confirmFolderDelete) {
+                          if (ImGui::Button("フォルダを削除")) {
+                              confirmFolderDelete = true;
+                              message.clear();
+                          }
+                      } else {
+                          const int destination = rpsFallbackFolder(folders, folderEditing);
+                          ImGui::TextWrapped("カードは「%s」へ移動します。カード自体は削除されません。",
+                              rpsFolderLabel(folders, destination));
+                          if (ImGui::Button("移動してフォルダ削除")) {
+                              for (auto& card : cards)
+                                  if (card.kind == folderEditing) card.kind = destination;
+                              // Save the migrated card assignments while both folders still exist.
+                              rpsPersistCards(cards);
+                              if (category == folderEditing) category = -1;
+                              folders.erase(folders.begin() + current);
+                              rpsPersistFolders(folders, allSort);
+                              editFolder(-1);
+                              resetScroll = true;
+                              message = "カードを残してフォルダを削除しました";
+                          }
+                          ImGui::SameLine();
+                          if (ImGui::Button("削除を中止")) confirmFolderDelete = false;
+                      }
+                  }
+                  ImGui::TextWrapped("%s", message.c_str());
+              } else {
+                  if (ImGui::Button("管理一覧に戻る")) changeMode(1);
+                  ImGui::TextWrapped("カード名,バーコード を改行または ; で区切って入力");
+                  ImGui::SetNextItemWidth(std::min(uiScaled(300.f), ImGui::GetContentRegionAvail().x * 0.75f));
+                  rpsFolderCombo("フォルダ##rps_import", kind, folders);
+                  if (ImGui::Button("クリップボードから貼り付け")) {
+                      const char* clipboard = ImGui::GetClipboardText();
+                      if (clipboard == nullptr || *clipboard == 0) message = "クリップボードを取得できませんでした";
+                      else {
+                          const std::string text(clipboard);
+                          if (text.size() >= sizeof(bulk)) message = "長すぎます。分割してください";
+                          else {
+                              snprintf(bulk, sizeof(bulk), "%s", text.c_str());
+                              message.clear();
+                          }
+                      }
+                  }
+                  ImGui::InputTextMultiline("##rps_bulk", bulk, sizeof(bulk),
+                      ImVec2(-1, std::max(uiScaled(45.f), ImGui::GetContentRegionAvail().y - uiScaled(75.f))));
+                  if (ImGui::Button("まとめて保存")) {
+                      std::string lines(bulk);
+                      std::replace(lines.begin(), lines.end(), ';', '\n');
+                      size_t start = 0;
+                      int imported = 0, failed = 0;
+                      while (start <= lines.size()) {
+                          size_t end = lines.find('\n', start);
+                          std::string line = rpsTrim(lines.substr(start, end == std::string::npos ? end : end-start));
+                          if (!line.empty()) {
+                              size_t sep = line.find('\t');
+                              if (sep == std::string::npos) sep = line.find(',');
+                              if (sep == std::string::npos ||
+                                  rpsUpsert(cards, line.substr(0, sep), line.substr(sep+1), kind, folders) < 0)
+                                  ++failed;
+                              else ++imported;
+                          }
+                          if (end == std::string::npos) break;
+                          start = end + 1;
+                      }
+                      if (imported > 0) rpsPersistCards(cards);
+                      message = std::to_string(imported) + " 枚登録 / " + std::to_string(failed) + " 行エラー";
+                      if (failed == 0) bulk[0] = 0;
+                  }
+                  ImGui::TextWrapped("%s", message.c_str());
+              }
+          
+              ImGui::EndPopup();
+          }
+          } // namespace
+          
+          """
+          s = change_once(s, "static void gui_display_commands()",
+              helper + "\nstatic void gui_display_commands()")
+          anchor = "card_reader::barcodeSetCard(cardBuf);"
+          # Both RPS games use the SAME registry, not separate data stores.
+          # The outer barcodeAvailable() check still limits the feature to supported readers.
+          s = change_once(s, anchor, anchor + """
+                      if (settings.platform.isSystemSP()
+                              || settings.content.gameId.substr(0, 8) == "MKG TKOB"
+                              || settings.content.gameId.substr(0, 9) == "MUSHIKING"
+                              || settings.content.gameId == "MUSHIUSA '04 1ST VER0.900-")
+                          rpsCardLibrary(buttonWidth);""")
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff --stat
+
+      # Keep the generated debug key for subsequent successful V2 builds in this repository.
+      # The cache may expire and cannot recover a previous workflow's unknown signing key.
+      - name: Cache the V2 debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: flycast-rps-v2-debug-keystore-1
+
+      - name: Build Android APK
+        working-directory: shell/android-studio
+        run: ./gradlew assembleRelease --parallel
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: flycast-rps-cards-v4-apk
+          path: shell/android-studio/flycast/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 7

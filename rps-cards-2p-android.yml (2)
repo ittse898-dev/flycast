@@ -1,0 +1,462 @@
+name: Flycast RPS Cards 2P Android
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get -y install ccache libcurl4-openssl-dev ninja-build
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+
+      - name: Change the System SP controls and application ID
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def change_once(text, old, new):
+              if text.count(old) != 1:
+                  raise SystemExit("Unexpected source layout: " + old)
+              return text.replace(old, new, 1)
+
+          # Extend Dinosaur King's existing P1-to-P2 button remaps.
+          p = Path("core/hw/naomi/naomi_roms_input.h")
+          s = p.read_text()
+          anchor = '{ DC_BTN_X, "ROCK P2", 0, DC_BTN_A },'
+          s = change_once(s, anchor, anchor + '\n\t\t{ DC_BTN_Y, "SCISSORS P2", 0, DC_BTN_B },\n\t\t{ DC_BTN_Z, "PAPER P2", 0, DC_BTN_C },')
+          p.write_text(s)
+
+          p = Path("core/ui/vgamepad.cpp")
+          s = p.read_text()
+          # Recognize the actual Dinosaur King input descriptor rather than all System SP games.
+          anchor = "static bool serviceMode;"
+          s = change_once(s, anchor, anchor + """
+          static bool rpsGame()
+          {
+              if (!settings.platform.isSystemSP() || NaomiGameInputs == nullptr)
+                  return false;
+              for (const auto& button : NaomiGameInputs->buttons)
+              {
+                  if (button.name == nullptr)
+                      break;
+                  if (button.source == DC_BTN_X && std::string(button.name) == "ROCK P2")
+                      return true;
+              }
+              return false;
+          }
+          """)
+          # The existing DPad and Buttons layout groups now move P1 and P2 independently.
+          # All actual positions AND sizes are changed, so touch and rendering agree.
+          anchor = "Controls[InsertCard].size = { Layout[Elem_InsertCard].dw * scale, Layout[Elem_InsertCard].dh * scale };"
+          s = change_once(s, anchor, anchor + """
+              if (rpsGame())
+              {
+                  // P1 (left): rock above, scissors lower left, paper lower right.
+                  Controls[A].pos = Controls[Up].pos;
+                  Controls[B].pos = Controls[Left].pos;
+                  Controls[X].pos = Controls[Right].pos;
+                  Controls[A].size = Controls[B].size = Controls[X].size = Controls[Up].size;
+
+                  // P2 (right): same triangle, with three distinct P2 input sources.
+                  const float rightScale = Layout[Elem_Buttons].scale * uiscale;
+                  const float bx = Layout[Elem_Buttons].x * dcw - dx;
+                  const float by = Layout[Elem_Buttons].y * 480.f;
+                  Controls[Y].pos = { bx + 64.f * rightScale, by };
+                  Controls[Btn4].pos = { bx, by + 64.f * rightScale };
+                  Controls[Btn5].pos = { bx + 128.f * rightScale, by + 64.f * rightScale };
+                  Controls[Y].size = Controls[Btn4].size = Controls[Btn5].size =
+                      { 64.f * rightScale, 64.f * rightScale };
+              }""")
+          # Draw the same RPS art for both players. Y, Btn4 and Btn5 retain their distinct keys.
+          anchor = "const ImVec2* uv1 = &control.uv1;"
+          s = change_once(s, anchor, anchor + """
+              if (rpsGame())
+              {
+                  const Control* art = nullptr;
+                  switch (controlId)
+                  {
+                  case Y: art = &Controls[A]; break;
+                  case Btn4: art = &Controls[B]; break;
+                  case Btn5: art = &Controls[X]; break;
+                  default: break;
+                  }
+                  if (art != nullptr)
+                  {
+                      uv0 = &art->uv0;
+                      uv1 = &art->uv1;
+                  }
+              }""")
+          # Do not disable the two extended P2 controls on Dinosaur King.
+          anchor = "else if (settings.platform.isSystemSP())\n\t\t{\n\t\t\tdisableControl(Btn4);\n\t\t\tdisableControl(Btn5);\n\t\t}"
+          s = change_once(s, anchor, "else if (settings.platform.isSystemSP() && !rpsGame())\n\t\t{\n\t\t\tdisableControl(Btn4);\n\t\t\tdisableControl(Btn5);\n\t\t}")
+          # Reapply the cached layout on game entry; non-Dino games get the original layout.
+          s = change_once(s, "void startGame()\n{",
+              "void startGame()\n{\n\tif (Controls[Left].pos.x != 0.f)\n\t\tapplyLayout();")
+          # In-game layout editing: show only the six gameplay keys and the auxiliary controls.
+          anchor = "void startEditing()\n{\n\tenableAllControls();"
+          s = change_once(s, anchor, anchor + """
+              if (rpsGame())
+              {
+                  disableControl(Left);
+                  disableControl(Up);
+                  disableControl(Right);
+                  disableControl(Down);
+                  disableControl(AnalogArea);
+                  disableControl(LeftTrigger);
+                  disableControl(RightTrigger);
+                  disableControl(Start);
+                  applyLayout();
+              }""")
+          # Ignore layout anchors of controls that are not independently movable in Dino mode.
+          anchor = "Element layoutHitTest(float x, float y)\n{\n\tfor (const auto& element : Layout)\n\t\tif (element.hitTest(x, y))\n\t\t\treturn static_cast<Element>(&element - &Layout[0]);\n\treturn Elem_None;\n}"
+          s = change_once(s, anchor, """Element layoutHitTest(float x, float y)
+          {
+              for (const auto& element : Layout)
+              {
+                  Element id = static_cast<Element>(&element - &Layout[0]);
+                  if (rpsGame() && id != Elem_DPad && id != Elem_Buttons &&
+                      id != Elem_FForward && id != Elem_ServiceMode && id != Elem_InsertCard)
+                      continue;
+                  if (element.hitTest(x, y))
+                      return id;
+              }
+              return Elem_None;
+          }""")
+          p.write_text(s)
+
+          p = Path("shell/android-studio/flycast/build.gradle.kts")
+          s = p.read_text()
+          s = change_once(s, 'applicationId = "com.flycast.emulator"',
+              'applicationId = "com.flycast.emulator.rpslayout"')
+          s = change_once(s, 'signingConfig = signingConfigs.getByName("release")',
+              'signingConfig = signingConfigs.getByName("debug")')
+          p.write_text(s)
+
+          p = Path("shell/android-studio/flycast/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          s = change_once(s, 'android:label="@string/app_name"',
+              'android:label="Flycast RPS"')
+          p.write_text(s)
+          # Add a local card registry to the existing barcode menu.
+          p = Path("core/ui/gui.cpp")
+          s = p.read_text()
+          helper = r"""
+          // Local, user-managed card library for the custom Android build.
+          namespace {
+          struct RpsSavedCard {
+              std::string name;
+              std::string code;
+              int kind = 0;
+              bool favorite = false;
+          };
+          constexpr int RpsCardLimit = 1000;
+          constexpr const char *RpsCardSection = "rps_card_library";
+          const char *const RpsCardKinds[] = {
+              "恐竜", "わざ", "超わざ", "たまご", "その他"
+          };
+          
+          static std::string rpsHexEncode(const std::string& value)
+          {
+              const char *digits = "0123456789ABCDEF";
+              std::string result;
+              for (unsigned char c : value) {
+                  result += digits[c >> 4];
+                  result += digits[c & 15];
+              }
+              return result;
+          }
+          
+          static std::string rpsHexDecode(const std::string& value)
+          {
+              auto digit = [](char c) -> int {
+                  if (c >= '0' && c <= '9') return c - '0';
+                  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                  return -1;
+              };
+              if (value.size() % 2 != 0) return {};
+              std::string result;
+              for (size_t i = 0; i < value.size(); i += 2) {
+                  int a = digit(value[i]), b = digit(value[i + 1]);
+                  if (a < 0 || b < 0) return {};
+                  result += char(a * 16 + b);
+              }
+              return result;
+          }
+          
+          static std::string rpsTrim(std::string value)
+          {
+              size_t first = value.find_first_not_of(" \t\r\n");
+              if (first == std::string::npos) return {};
+              return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+          }
+          
+          static std::string rpsCardKey(int index)
+          {
+              return "entry_" + std::to_string(index);
+          }
+          
+          static void rpsSaveCard(int index, const RpsSavedCard& card)
+          {
+              config::saveStr(RpsCardSection, rpsCardKey(index),
+                  std::to_string(card.kind) + ":" + rpsHexEncode(card.name) + ":" + rpsHexEncode(card.code));
+          }
+          
+          static std::vector<RpsSavedCard> rpsLoadCards()
+          {
+              std::vector<RpsSavedCard> cards;
+              std::string rawCount = config::loadStr(RpsCardSection, "count", "unset");
+              if (rawCount == "unset") {
+                  cards.push_back({"ティラノサウルス (Hunter)", "SEGA6DMG8L7K", 0});
+                  return cards;
+              }
+              int count = 0;
+              try { count = std::stoi(rawCount); } catch (...) {}
+              count = std::max(0, std::min(count, RpsCardLimit));
+              for (int i = 0; i < count; ++i) {
+                  std::string entry = config::loadStr(RpsCardSection, rpsCardKey(i), "");
+                  size_t a = entry.find(':');
+                  size_t b = a == std::string::npos ? a : entry.find(':', a + 1);
+                  if (a != 1 || b == std::string::npos || entry[0] < '0' || entry[0] > '4') continue;
+                  RpsSavedCard card{rpsHexDecode(entry.substr(a+1, b-a-1)),
+                                   rpsHexDecode(entry.substr(b+1)), entry[0]-'0'};
+                  card.favorite = config::loadStr(RpsCardSection, "favorite_" + std::to_string(i), "0") == "1";
+                  if (!card.name.empty() && !card.code.empty() && card.code.size() <= 63)
+                      cards.push_back(card);
+              }
+              return cards;
+          }
+          
+          static void rpsPersistCards(const std::vector<RpsSavedCard>& cards)
+          {
+              // Don't rewrite entries that have not changed.
+              for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
+                  const auto& card = cards[i];
+                  const std::string encoded = std::to_string(card.kind) + ":" +
+                      rpsHexEncode(card.name) + ":" + rpsHexEncode(card.code);
+                  if (config::loadStr(RpsCardSection, rpsCardKey(i), "") != encoded)
+                      rpsSaveCard(i, card);
+                  config::saveStr(RpsCardSection, "favorite_" + std::to_string(i), card.favorite ? "1" : "0");
+              }
+              config::saveStr(RpsCardSection, "count", std::to_string(cards.size()));
+              SaveSettings();
+          }
+          
+          static int rpsUpsert(std::vector<RpsSavedCard>& cards, std::string name,
+                               std::string code, int kind)
+          {
+              name = rpsTrim(name);
+              code = rpsTrim(code);
+              if (name.empty() || name.size() > 127 || code.empty() || code.size() > 63 ||
+                  kind < 0 || kind > 4 ||
+                  !std::all_of(code.begin(), code.end(), [](unsigned char c) { return c >= 33 && c <= 126; }))
+                  return -1;
+              for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
+                  if (cards[i].code == code) {
+                      const bool favorite = cards[i].favorite;
+                      cards[i] = {name, code, kind, favorite};
+                      return i;
+                  }
+              }
+              if (cards.size() >= RpsCardLimit) return -1;
+              cards.push_back({name, code, kind});
+              return static_cast<int>(cards.size()) - 1;
+          }
+          
+          static void rpsCardLibrary(float buttonWidth)
+          {
+              static std::vector<RpsSavedCard> cards;
+              static char filter[128] = {};
+              static char name[128] = {};
+              static char code[64] = {};
+              static char bulk[16384] = {};
+              static int kind = 0;
+              static int selected = -1;
+              static bool importMode = false;
+              static bool favoritesOnly = false;
+              static bool confirmDelete = false;
+              static std::string message;
+              const char *popup = "カード一覧##rps_library";
+          
+              if (ImGui::Button("カード一覧", ScaledVec2(buttonWidth, 38))) {
+                  cards = rpsLoadCards();
+                  filter[0] = name[0] = bulk[0] = 0;
+                  snprintf(code, sizeof(code), "%s", card_reader::barcodeGetCard().c_str());
+                  selected = -1;
+                  kind = 0;
+                  message.clear();
+                  importMode = confirmDelete = false;
+                  ImGui::OpenPopup(popup);
+              }
+              if (!ImGui::IsPopupOpen(popup)) return;
+          
+              const ImVec2 display = ImGui::GetIO().DisplaySize;
+              ImGui::SetNextWindowSize(ImVec2(std::min(uiScaled(570.f), display.x - uiScaled(12.f)),
+                                            std::min(uiScaled(490.f), display.y - uiScaled(12.f))),
+                                      ImGuiCond_Appearing);
+              centerNextWindow();
+              if (!ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+          
+              ImGui::Text("登録済み: %d 枚", static_cast<int>(cards.size()));
+              ImGui::SameLine();
+              if (ImGui::Button(importMode ? "一覧に戻る" : "一括登録")) {
+                  importMode = !importMode;
+                  message.clear();
+                  confirmDelete = false;
+              }
+          
+              if (importMode) {
+                  ImGui::TextWrapped("1行に カード名,バーコード を入力してください。");
+                  ImGui::Combo("種類##rps_import", &kind, RpsCardKinds, 5);
+                  ImGui::InputTextMultiline("##rps_bulk", bulk, sizeof(bulk),
+                                            ImVec2(-1, std::max(uiScaled(70.f),
+                                                ImGui::GetContentRegionAvail().y - uiScaled(85.f))));
+                  if (ImGui::Button("まとめて保存")) {
+                      std::string lines(bulk);
+                      size_t start = 0;
+                      int imported = 0, failed = 0;
+                      while (start <= lines.size()) {
+                          size_t end = lines.find('\n', start);
+                          std::string line = rpsTrim(lines.substr(start, end == std::string::npos ? end : end-start));
+                          if (!line.empty()) {
+                              size_t sep = line.find('\t');
+                              if (sep == std::string::npos) sep = line.find(',');
+                              if (sep == std::string::npos ||
+                                  rpsUpsert(cards, line.substr(0, sep), line.substr(sep+1), kind) < 0)
+                                  ++failed;
+                              else ++imported;
+                          }
+                          if (end == std::string::npos) break;
+                          start = end + 1;
+                      }
+                      if (imported > 0) rpsPersistCards(cards);
+                      message = std::to_string(imported) + " 枚登録 / " + std::to_string(failed) + " 行エラー";
+                      if (failed == 0) bulk[0] = 0;
+                  }
+                  ImGui::SameLine();
+                  if (ImGui::Button("閉じる")) ImGui::CloseCurrentPopup();
+                  ImGui::TextWrapped("%s", message.c_str());
+                  ImGui::EndPopup();
+                  return;
+              }
+          
+              ImGui::TextUnformatted("検索（名前・コード）");
+              ImGui::SetNextItemWidth(-1.f);
+              InputText("##rps_search", filter, sizeof(filter), ImGuiInputTextFlags_None);
+              ImGui::Checkbox("お気に入りのみ", &favoritesOnly);
+              const float listHeight = std::max(uiScaled(60.f),
+                  ImGui::GetContentRegionAvail().y - uiScaled(240.f));
+              ImGui::BeginChild("##rps_entries", ImVec2(0, listHeight), ImGuiChildFlags_Borders,
+                                ImGuiWindowFlags_DragScrolling);
+              for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
+                  const auto& card = cards[i];
+                  if (favoritesOnly && !card.favorite) continue;
+                  if (card.name.find(filter) == std::string::npos &&
+                      card.code.find(filter) == std::string::npos &&
+                      std::string(RpsCardKinds[card.kind]).find(filter) == std::string::npos)
+                      continue;
+                  ImGui::PushID(i);
+                  const std::string label = std::string(card.favorite ? "[*] " : "") + RpsCardKinds[card.kind] + " | " + card.name + "##rps_item";
+                  if (ImGui::Selectable(label.c_str(), selected == i, 0, ImVec2(0, uiScaled(30.f)))) {
+                      selected = i;
+                      snprintf(name, sizeof(name), "%s", card.name.c_str());
+                      snprintf(code, sizeof(code), "%s", card.code.c_str());
+                      kind = card.kind;
+                      confirmDelete = false;
+                      message.clear();
+                  }
+                  ImGui::PopID();
+              }
+              ImGui::EndChild();
+          
+              ImGui::TextUnformatted("カード名");
+              ImGui::SetNextItemWidth(-1.f);
+              InputText("##rps_name", name, sizeof(name), ImGuiInputTextFlags_None);
+              ImGui::TextUnformatted("バーコード");
+              ImGui::SetNextItemWidth(-1.f);
+              InputText("##rps_code", code, sizeof(code), ImGuiInputTextFlags_None);
+              ImGui::Combo("種類##rps_kind", &kind, RpsCardKinds, 5);
+          
+              if (ImGui::Button("保存")) {
+                  int index = rpsUpsert(cards, name, code, kind);
+                  if (index >= 0) {
+                      selected = index;
+                      rpsPersistCards(cards);
+                      message = "保存しました";
+                  } else message = "カード名とバーコードを確認してください";
+                  confirmDelete = false;
+              }
+              ImGui::SameLine();
+              if (ImGui::Button("このカードを使う")) {
+                  std::string current = rpsTrim(code);
+                  if (!current.empty() && current.size() <= 63) {
+                      card_reader::barcodeSetCard(current.c_str());
+                      ImGui::CloseCurrentPopup();
+                      GamepadDevice::load_system_mappings();
+                      gui_resume_game();
+                  } else message = "バーコードを入力してください";
+              }
+              ImGui::SameLine();
+              if (ImGui::Button("閉じる")) ImGui::CloseCurrentPopup();
+          
+              if (selected >= 0 && selected < static_cast<int>(cards.size())) {
+                  if (ImGui::Button(cards[selected].favorite ? "お気に入り解除" : "お気に入り登録")) {
+                      cards[selected].favorite = !cards[selected].favorite;
+                      rpsPersistCards(cards);
+                  }
+                  if (!confirmDelete) {
+                      if (ImGui::Button("選択カードを削除")) confirmDelete = true;
+                  } else {
+                      if (ImGui::Button("削除を確定")) {
+                          cards.erase(cards.begin() + selected);
+                          selected = -1;
+                          confirmDelete = false;
+                          name[0] = code[0] = 0;
+                          rpsPersistCards(cards);
+                          message = "削除しました";
+                      }
+                      ImGui::SameLine();
+                      if (ImGui::Button("削除を中止")) confirmDelete = false;
+                  }
+              }
+              ImGui::TextWrapped("%s", message.c_str());
+              ImGui::EndPopup();
+          }
+          } // namespace
+          
+          """
+          s = change_once(s, "static void gui_display_commands()",
+              helper + "\nstatic void gui_display_commands()")
+          anchor = "card_reader::barcodeSetCard(cardBuf);"
+          s = change_once(s, anchor, anchor + "\n\t\t\tif (settings.platform.isSystemSP())\n\t\t\t\trpsCardLibrary(buttonWidth);")
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff --stat
+
+      - name: Build Android APK
+        working-directory: shell/android-studio
+        run: ./gradlew assembleRelease --parallel
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: flycast-rps-cards-2p-apk
+          path: shell/android-studio/flycast/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 7
